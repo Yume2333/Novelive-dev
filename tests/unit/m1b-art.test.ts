@@ -3276,6 +3276,38 @@ test('stops starting confirm-point-1 candidates once a main visual fails the bat
 	}
 }, 30_000)
 
+test('a failed confirm-point-1 batch leaves no candidate written after it rejects', async () => {
+	let landscapes = 0
+	const render = vi
+		.fn<ReturnType<typeof artModels.imageRenderer>>()
+		.mockImplementation(async (_prompt, _refs, _size, transparent) => {
+			if (transparent || landscapes++ === 0)
+				return { error: { code: 'unsupported', message: '文生图能力不支持' } }
+			await new Promise((resolve) => setTimeout(resolve, 100))
+			return { bytes: await picture(320, 180, false) }
+		})
+	const renderer = vi.spyOn(artModels, 'imageRenderer').mockReturnValue(render)
+	const fetch = kernelFetch({
+		slots: () => painterSlots('Ada'),
+		audit: () => passingAudit(),
+	})
+	try {
+		await projectTest(async (project) => {
+			const art = service(project, { mode: 'replay', fetch })
+			await expect(art.candidates(bible, ['c1'])).rejects.toThrow('能力不支持')
+			// The second main visual was still drawing when the first failed; it
+			// is aborted rather than left to save into the candidate cache later.
+			await new Promise((resolve) => setTimeout(resolve, 3000))
+			const second = projectFiles
+				.style({ level: 'series' })
+				.path.replace('bible/style.json', 'candidates/style/visual-2.webp')
+			await expect(project.readFile(second)).rejects.toThrow()
+		})
+	} finally {
+		renderer.mockRestore()
+	}
+}, 30_000)
+
 test('preserves audited candidates into needs_attention when painter or visual audit escalates on retry', async () => {
 	for (const culprit of ['painter', 'audit'] as const) {
 		const render = validSpriteRender()

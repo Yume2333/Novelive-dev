@@ -1296,12 +1296,20 @@ export class ArtProduction {
 		const cachePath = (path: string) =>
 			projectFiles.style(styleScope).path.replace('bible/style.json', path)
 		const matting: CostumeCandidateBudget['matting'] = {}
+		// A missing main visual or a thrown job fails the whole batch. Its signal
+		// stops queued candidates from starting and aborts the ones drawing, so
+		// nothing writes into the candidate cache after the batch rejects.
+		const batch = new AbortController()
+		const signal = this.options.signal
+			? AbortSignal.any([this.options.signal, batch.signal])
+			: batch.signal
+		const painter = new ArtProduction(this.project, { ...this.options, signal })
 		const persistCandidate = async (
 			path: string,
 			png: Buffer,
 			portrait: boolean,
 		) => {
-			const profile = await this.saveWebp(
+			const profile = await painter.saveWebp(
 				path,
 				png,
 				this.outputSize(portrait),
@@ -1473,7 +1481,7 @@ export class ArtProduction {
 			if (await this.file(job.path)) return { job, saved: true }
 			if (await this.file(job.fallbackPath))
 				return { job, saved: false, fallback: {} }
-			const result = await this.paint(
+			const result = await painter.paint(
 				job.drawing,
 				this.nativeSize(job.portrait),
 				job.portrait,
@@ -1508,13 +1516,7 @@ export class ArtProduction {
 			await persistCandidate(job.path, retained, job.portrait)
 			return { job, saved: true }
 		}
-		// A missing main visual or a thrown job fails the whole batch, so stop
-		// queued candidates from drawing once that is known.
-		const batch = new AbortController()
-		const signal = this.options.signal
-			? AbortSignal.any([this.options.signal, batch.signal])
-			: batch.signal
-		const outcomes = await Promise.all(
+		const settled = await Promise.allSettled(
 			jobs.map((job) =>
 				lanes.run(
 					async () => {
@@ -1536,6 +1538,11 @@ export class ArtProduction {
 				),
 			),
 		)
+		signal.throwIfAborted()
+		const outcomes = settled.map((result) => {
+			if (result.status === 'rejected') throw result.reason
+			return result.value
+		})
 
 		// ---- deterministic assembly in declared order ----
 		const byKey = new Map<string, JobOutcome[]>()
