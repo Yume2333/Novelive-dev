@@ -475,11 +475,14 @@ export function chapterWorker(
 		ledger: Awaited<ReturnType<typeof closeLedger>>['ledger'],
 		marks?: readonly ProposedMark[],
 	) {
-		const files = new Map([[draft(ctx.chapterId), script]])
-		if (ledger) {
-			const file = projectFiles.ledger(ctx.chapterId)
-			files.set(file.path, encodeProjectDocument(file, ledger))
-		}
+		const ledgerFile = projectFiles.ledger(ctx.chapterId)
+		const files = new Map<string, string | Uint8Array | null>([
+			[draft(ctx.chapterId), script],
+			[
+				ledgerFile.path,
+				ledger ? encodeProjectDocument(ledgerFile, ledger) : null,
+			],
+		])
 		await withResourceLock(
 			project,
 			[`chapter:${ctx.chapterId}`, `settings:${work.workId}`],
@@ -506,7 +509,8 @@ export function chapterWorker(
 					)
 				} else {
 					for (const [path, content] of files)
-						await project.writeFile(path, content)
+						if (content === null) await project.removeFile(path)
+						else await project.writeFile(path, content)
 					if (marks !== undefined)
 						await replaceMarkSuggestions(project, volumeId, ctx, marks)
 				}
