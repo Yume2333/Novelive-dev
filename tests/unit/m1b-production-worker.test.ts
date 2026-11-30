@@ -2600,18 +2600,61 @@ test.each([
 		const fetch: typeof globalThis.fetch = async (input, init) => {
 			const request = new Request(input, init)
 			const body = await request.arrayBuffer()
-			const parsed = JSON.parse(new TextDecoder().decode(body)) as {
+			const text = new TextDecoder().decode(body)
+			const parsed = JSON.parse(text) as {
 				tools?: { function?: { name?: string } }[]
 			}
-			if (
-				(parsed.tools ?? []).some(
-					(tool) => tool.function?.name === 'submit_ledger',
-				)
+			const tools = (parsed.tools ?? []).map(
+				(tool) => tool.function?.name ?? '',
 			)
+			if (tools.includes('submit_ledger'))
 				return Response.json(
 					{ error: { message: 'ledger degraded' } },
 					{ status: 400 },
 				)
+			if (tools.includes('submit_review')) {
+				const lineId = text.match(/纸船从桥下漂过。 #([0-9a-f]{4})\b/)?.[1]
+				return kernelSse('submit_review', {
+					issues: lineId
+						? [
+								{
+									category: 'sequence',
+									severity: 'major',
+									sourceRef: {
+										paragraphId: 'p0001',
+										quote: '暮色中，一只纸船从桥下漂过。',
+									},
+									scriptRef: { lineIds: [lineId] },
+									problem: '补充退场。',
+								},
+							]
+						: [],
+				})
+			}
+			if (tools.includes('submit_style_review'))
+				return kernelSse('submit_style_review', { issues: [] })
+			if (tools.includes('submit_revision')) {
+				const lineId = text.match(/纸船从桥下漂过。 #([0-9a-f]{4})\b/)?.[1]
+				const issueId = text.match(/\b(rv\d+)\b/)?.[1] ?? 'rv01'
+				return kernelSse('submit_revision', {
+					edits: lineId
+						? [
+								{
+									op: 'insertAfter',
+									lineId,
+									nvs: ': 桥上空无一人。',
+									issueIds: [issueId],
+								},
+							]
+						: [],
+				})
+			}
+			if (tools.includes('verify_fixes')) {
+				const issueId = text.match(/\b(rv\d+)\b/)?.[1] ?? 'rv01'
+				return kernelSse('verify_fixes', {
+					results: [{ issueId, status: 'fixed' }],
+				})
+			}
 			return baseFlow(
 				new Request(request.url, {
 					method: request.method,
@@ -2701,3 +2744,85 @@ test.each([
 		}
 	},
 )
+
+test('preserves valid draft ledger when review makes no script changes and ledger update degrades', async () => {
+	const { projectDir, workId } = await fixture()
+	const project = await Project.open(projectDir)
+	try {
+		const work = await project.read(projectFiles.work('v0001', workId))
+		const chapterId = work.chapterIds[0]
+		const draft = `source/production/${chapterId}/draft.nvs`
+		const ledgerFile = projectFiles.ledger(chapterId)
+		// Match formatScript() output (with trailing newline) so an unchanged review
+		// produces the exact same script text.
+		const scene =
+			'scene 纸船\nsource p0001-p0001\n\n: 暮色中，一只纸船从桥下漂过。\n'
+		const draftLedger = {
+			formatVersion: 1 as const,
+			chapterId,
+			stage: {
+				present: [
+					{ character: 'lin', costume: 'casual', expression: 'neutral' },
+				],
+			},
+			narrative: {
+				facts: [
+					{
+						characterId: 'lin',
+						chapterId,
+						fact: '林在初稿末尾仍留在桥上。',
+					},
+				],
+				injuries: [],
+				openThreads: [],
+			},
+		}
+		const config = createConfigStore(directory, createTestCipher(), true)
+		await config.update(configuration)
+		const models = await productionModels(config)
+		const baseFlow = writerFlow({
+			scenes: [{ title: '纸船', from: 'p0001', to: 'p0001', nvs: scene }],
+		})
+		let ledgerDegraded = false
+		const fetch: typeof globalThis.fetch = async (input, init) => {
+			const request = new Request(input, init)
+			const body = await request.arrayBuffer()
+			const parsed = JSON.parse(new TextDecoder().decode(body)) as {
+				tools?: { function?: { name?: string } }[]
+			}
+			if (
+				(parsed.tools ?? []).some(
+					(tool) => tool.function?.name === 'submit_ledger',
+				)
+			) {
+				ledgerDegraded = true
+				return Response.json(
+					{ error: { message: 'ledger degraded' } },
+					{ status: 400 },
+				)
+			}
+			return baseFlow(
+				new Request(request.url, {
+					method: request.method,
+					headers: request.headers,
+					body,
+				}),
+			)
+		}
+		project.tasks.registerWork({ workId, title: work.title })
+		await project.writeFile(draft, scene)
+		await project.write(ledgerFile, draftLedger)
+
+		const { worker } = chapterWorker(project, 'v0001', work, models, { fetch })
+		await worker.review({
+			workId,
+			chapterId,
+			link: 'none',
+			signal: new AbortController().signal,
+		})
+		expect(ledgerDegraded).toBe(true)
+		expect(await project.read(ledgerFile)).toEqual(draftLedger)
+	} finally {
+		if (project.database.isOpen) project.close()
+	}
+})

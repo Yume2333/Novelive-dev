@@ -474,15 +474,15 @@ export function chapterWorker(
 		script: string,
 		ledger: Awaited<ReturnType<typeof closeLedger>>['ledger'],
 		marks?: readonly ProposedMark[],
+		preserveLedger = false,
 	) {
 		const ledgerFile = projectFiles.ledger(ctx.chapterId)
 		const files = new Map<string, string | Uint8Array | null>([
 			[draft(ctx.chapterId), script],
-			[
-				ledgerFile.path,
-				ledger ? encodeProjectDocument(ledgerFile, ledger) : null,
-			],
 		])
+		if (ledger)
+			files.set(ledgerFile.path, encodeProjectDocument(ledgerFile, ledger))
+		else if (!preserveLedger) files.set(ledgerFile.path, null)
 		await withResourceLock(
 			project,
 			[`chapter:${ctx.chapterId}`, `settings:${work.workId}`],
@@ -694,6 +694,11 @@ export function chapterWorker(
 			step(async () => {
 				const shared = await input(ctx)
 				const script = (await project.readFile(draft(ctx.chapterId))).toString()
+				const beforeScenes = compiled(
+					script,
+					shared.paragraphs,
+					shared.scriptOptions,
+				).scenes
 				// Fidelity and style review run per scene in parallel inside the
 				// pipeline; revision applies line-anchored edits, verification
 				// re-checks them at most twice, and surviving blockers flag the
@@ -716,8 +721,7 @@ export function chapterWorker(
 						settings: shared.settings,
 					},
 					{
-						scenes: compiled(script, shared.paragraphs, shared.scriptOptions)
-							.scenes,
+						scenes: beforeScenes,
 					},
 					{
 						writer: models.writer,
@@ -747,11 +751,16 @@ export function chapterWorker(
 							? `审稿仍有 ${outcome.remainingBlockers.length} 条未解决的问题，剧本可能需要人工处理。`
 							: '审稿未完全通过，剧本可能需要人工处理。',
 					)
+				const revised = formatScript(outcome.scenes.map(({ scene }) => scene))
+				const unchanged =
+					revised === formatScript(beforeScenes.map(({ scene }) => scene))
 				await commitChapter(
 					ctx,
 					contentRevision([shared.writeInput, script]),
-					formatScript(outcome.scenes.map(({ scene }) => scene)),
+					revised,
 					ledger,
+					undefined,
+					unchanged,
 				)
 			}),
 
