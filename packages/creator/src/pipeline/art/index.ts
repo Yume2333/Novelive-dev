@@ -1514,7 +1514,7 @@ export class ArtProduction {
 		const signal = this.options.signal
 			? AbortSignal.any([this.options.signal, batch.signal])
 			: batch.signal
-		const settled = await Promise.allSettled(
+		const outcomes = await Promise.all(
 			jobs.map((job) =>
 				lanes.run(
 					async () => {
@@ -1525,7 +1525,7 @@ export class ArtProduction {
 								!outcome.saved &&
 								!(await this.file(job.path))
 							)
-								batch.abort(outcome.failure ?? new Error('没有生成可用图片。'))
+								throw outcome.failure ?? new Error('没有生成可用图片。')
 							return outcome
 						} catch (error) {
 							batch.abort(error)
@@ -1536,11 +1536,6 @@ export class ArtProduction {
 				),
 			),
 		)
-		signal.throwIfAborted()
-		const outcomes = settled.map((result) => {
-			if (result.status === 'rejected') throw result.reason
-			return result.value
-		})
 
 		// ---- deterministic assembly in declared order ----
 		const byKey = new Map<string, JobOutcome[]>()
@@ -1553,19 +1548,11 @@ export class ArtProduction {
 			list.push(outcome)
 			byKey.set(key, list)
 		}
-		const mainVisuals: Candidate[] = []
-		for (const [index, { id, path }] of mainPaths.entries()) {
-			const outcome = byKey.get(`main:${index}`)?.[0]
-			if (!outcome) {
-				// Either the creator's own main visual or an already-persisted file.
-				mainVisuals.push({ id, cachePath: path })
-				continue
-			}
-			if (!outcome.saved && !(await this.file(path))) {
-				throw outcome.failure ?? new Error('没有生成可用图片。')
-			}
-			mainVisuals.push({ id, cachePath: path })
-		}
+		// Every main visual job saved its image, otherwise the batch threw above.
+		const mainVisuals: Candidate[] = mainPaths.map(({ id, path }) => ({
+			id,
+			cachePath: path,
+		}))
 		const characters: VisualCandidates['characters'] = []
 		for (const group of costumeGroups) {
 			const list = byKey.get(group.key) ?? []
