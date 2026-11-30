@@ -1469,51 +1469,78 @@ export class ArtProduction {
 			fallback?: { png?: Buffer }
 			failure?: Error
 		}
-		const outcomes = await Promise.all(
+		const draw = async (job: VisualJob): Promise<JobOutcome> => {
+			if (await this.file(job.path)) return { job, saved: true }
+			if (await this.file(job.fallbackPath))
+				return { job, saved: false, fallback: {} }
+			const result = await this.paint(
+				job.drawing,
+				this.nativeSize(job.portrait),
+				job.portrait,
+				false,
+				job.optionalReference,
+				job.budget,
+				undefined,
+				1,
+				job.group.kind === 'costume' ? `${job.group.key}/${job.id}` : job.id,
+			)
+			let failure: Error | undefined
+			if ('issue' in result) {
+				if (result.stop === 'provider-unsupported')
+					throw new Error(result.issue)
+				if (
+					result.stop !== 'reference' &&
+					result.stop !== 'matting' &&
+					!(result.stop === 'moderation' && matting.error)
+				)
+					failure = new Error(result.issue)
+			}
+			const retained = 'png' in result ? result.png : result.reviewed
+			if (!retained)
+				return { job, saved: false, ...(failure ? { failure } : {}) }
+			if ('issue' in result && !result.mainWouldOffer)
+				return {
+					job,
+					saved: false,
+					fallback: { png: retained },
+					...(failure ? { failure } : {}),
+				}
+			await persistCandidate(job.path, retained, job.portrait)
+			return { job, saved: true }
+		}
+		// A missing main visual or a thrown job fails the whole batch, so stop
+		// queued candidates from drawing once that is known.
+		const batch = new AbortController()
+		const signal = this.options.signal
+			? AbortSignal.any([this.options.signal, batch.signal])
+			: batch.signal
+		const settled = await Promise.allSettled(
 			jobs.map((job) =>
-				lanes.run(async (): Promise<JobOutcome> => {
-					if (await this.file(job.path)) return { job, saved: true }
-					if (await this.file(job.fallbackPath))
-						return { job, saved: false, fallback: {} }
-					const result = await this.paint(
-						job.drawing,
-						this.nativeSize(job.portrait),
-						job.portrait,
-						false,
-						job.optionalReference,
-						job.budget,
-						undefined,
-						1,
-						job.group.kind === 'costume'
-							? `${job.group.key}/${job.id}`
-							: job.id,
-					)
-					let failure: Error | undefined
-					if ('issue' in result) {
-						if (result.stop === 'provider-unsupported')
-							throw new Error(result.issue)
-						if (
-							result.stop !== 'reference' &&
-							result.stop !== 'matting' &&
-							!(result.stop === 'moderation' && matting.error)
-						)
-							failure = new Error(result.issue)
-					}
-					const retained = 'png' in result ? result.png : result.reviewed
-					if (!retained)
-						return { job, saved: false, ...(failure ? { failure } : {}) }
-					if ('issue' in result && !result.mainWouldOffer)
-						return {
-							job,
-							saved: false,
-							fallback: { png: retained },
-							...(failure ? { failure } : {}),
+				lanes.run(
+					async () => {
+						try {
+							const outcome = await draw(job)
+							if (
+								job.group.kind === 'main' &&
+								!outcome.saved &&
+								!(await this.file(job.path))
+							)
+								batch.abort(outcome.failure ?? new Error('没有生成可用图片。'))
+							return outcome
+						} catch (error) {
+							batch.abort(error)
+							throw error
 						}
-					await persistCandidate(job.path, retained, job.portrait)
-					return { job, saved: true }
-				}),
+					},
+					{ signal },
+				),
 			),
 		)
+		signal.throwIfAborted()
+		const outcomes = settled.map((result) => {
+			if (result.status === 'rejected') throw result.reason
+			return result.value
+		})
 
 		// ---- deterministic assembly in declared order ----
 		const byKey = new Map<string, JobOutcome[]>()
